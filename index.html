@@ -190,7 +190,7 @@
   }
   .card-body { padding: 18px; }
 
-  textarea, input[type="text"], input[type="email"], input[type="tel"] {
+  textarea, input[type="text"], input[type="email"], input[type="tel"], input[type="password"] {
     background: var(--surface2);
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -202,7 +202,7 @@
     transition: border-color 0.12s, box-shadow 0.12s;
   }
   textarea { width: 100%; resize: vertical; }
-  textarea:focus, input[type="text"]:focus, input[type="email"]:focus, input[type="tel"]:focus {
+  textarea:focus, input[type="text"]:focus, input[type="email"]:focus, input[type="tel"]:focus, input[type="password"]:focus {
     outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim);
   }
   textarea::placeholder, input::placeholder { color: var(--text-dim); }
@@ -830,6 +830,36 @@
   }
   .field-group { display: flex; flex-direction: column; gap: 4px; }
 
+  /* ---- SIGN-IN ---- */
+  .signin-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    background: var(--bg);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .signin-overlay.open { display: flex; }
+  .signin-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 20px 60px rgba(0,17,102,0.12);
+    width: min(380px, 100%);
+    padding: 32px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .signin-logo { width: 170px; margin-bottom: 4px; }
+  .signin-title { font-size: 20px; font-weight: 700; color: var(--text); }
+  .signin-sub { font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }
+  .signin-error { font-size: 12px; color: var(--reject); min-height: 16px; }
+  .signin-btn { justify-content: center; width: 100%; }
+  .signout-btn { margin-top: auto; }
+
   /* ---- EMAIL MODAL ---- */
   .modal-overlay {
     position: fixed;
@@ -1161,6 +1191,9 @@
       </button>
     </nav>
 
+    <button class="nav-btn signout-btn" onclick="signOut()" title="Sign out of BridgeBuilder">
+      <span class="ni">⎋</span> Sign out
+    </button>
   </aside>
 
   <!-- MAIN -->
@@ -1774,6 +1807,17 @@
 </div>
 
 <!-- EMAIL MODAL -->
+<div class="signin-overlay" id="signin-overlay" role="dialog" aria-modal="true" aria-labelledby="signin-title">
+  <form class="signin-card" onsubmit="submitSignIn(event)">
+    <img src="employbridge-logo.png" alt="Employbridge" class="signin-logo" />
+    <div class="signin-title" id="signin-title">BridgeBuilder</div>
+    <div class="signin-sub" id="signin-sub">Enter the team passcode to continue.</div>
+    <input type="password" id="signin-passcode" autocomplete="current-password" placeholder="Team passcode" aria-label="Team passcode" required />
+    <div class="signin-error" id="signin-error" role="alert"></div>
+    <button type="submit" class="btn-analyze signin-btn" id="signin-btn">Sign in</button>
+  </form>
+</div>
+
 <div class="modal-overlay" id="email-modal" onclick="handleModalOverlayClick(event)">
   <div class="modal">
     <div class="modal-header">
@@ -1807,77 +1851,159 @@ let config = {
   generateUrl: 'https://resume-review-fn-bydkf6hrgvaadwcj.centralus-01.azurewebsites.net/api/generate',
   emailUrl: 'https://resume-review-fn-bydkf6hrgvaadwcj.centralus-01.azurewebsites.net/api/email',
   interviewUrl: 'https://resume-review-fn-bydkf6hrgvaadwcj.centralus-01.azurewebsites.net/api/interview',
-  key: ''
+  loginUrl: 'https://resume-review-fn-bydkf6hrgvaadwcj.centralus-01.azurewebsites.net/api/login',
+  storageUrl: 'https://resume-review-fn-bydkf6hrgvaadwcj.centralus-01.azurewebsites.net/api/storage',
 };
 
 // ============================================================
-//  AZURE TABLE STORAGE
+//  SIGN-IN (team passcode)
 // ============================================================
-const STORAGE = {
-  account: 'resumereviewstorageeb',
-  sas: 'sv=2024-11-04&ss=bfqt&srt=sco&sp=rwdlacupiytfx&se=2029-03-18T04:24:58Z' +
-       '&st=2026-03-17T20:09:58Z&spr=https' +
-       '&sig=uCA0xyX58r518bGqCFhRkT4AAIDpn8sLZsa1Ee78nt8%3D',
-  base() { return `https://${this.account}.table.core.windows.net`; },
-};
+// Signing in exchanges the team passcode for a session token that expires
+// after a set time (12 hours by default). Every API call sends it.
+const SESSION_STORAGE_KEY = 'bridgebuilder.session';
+let signInPromise = null;
+let signInResolve = null;
 
-const AzureTable = {
-  url(table, suffix = '') {
-    return `${STORAGE.base()}/${table}${suffix}?${STORAGE.sas}`;
-  },
+function getSessionToken() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY) || 'null');
+    // Treat a session that ends within a minute as already over.
+    if (s && s.token && s.expiresAt > Date.now() + 60000) return s.token;
+  } catch { /* corrupt entry */ }
+  return null;
+}
 
-  async createTable(name) {
+function clearSession() {
+  localStorage.removeItem(SESSION_STORAGE_KEY);
+}
+
+// Shows the sign-in screen and resolves once the user has signed in.
+// Concurrent callers share one prompt.
+function requireSignIn(message = '') {
+  document.getElementById('signin-sub').textContent = message || 'Enter the team passcode to continue.';
+  if (!signInPromise) {
+    signInPromise = new Promise(resolve => { signInResolve = resolve; });
+    document.getElementById('signin-error').textContent = '';
+    document.getElementById('signin-overlay').classList.add('open');
+    setTimeout(() => document.getElementById('signin-passcode').focus(), 0);
+  }
+  return signInPromise;
+}
+
+async function submitSignIn(event) {
+  event.preventDefault();
+  const input = document.getElementById('signin-passcode');
+  const btn = document.getElementById('signin-btn');
+  const errorEl = document.getElementById('signin-error');
+  if (!input.value) return;
+
+  btn.disabled = true;
+  errorEl.textContent = '';
+  try {
+    let response;
     try {
-      await fetch(`${STORAGE.base()}/Tables?${STORAGE.sas}`, {
+      response = await fetch(config.loginUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ TableName: name }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: input.value }),
       });
-    } catch(e) { /* ignore — table may already exist */ }
-  },
+    } catch {
+      throw new Error('Could not reach the BridgeBuilder server. Check your connection and try again.');
+    }
+    let data = {};
+    try { data = await response.json(); } catch { /* non-JSON body */ }
+    if (!response.ok) throw new Error(data.error || `Sign-in failed (${response.status}).`);
 
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ token: data.token, expiresAt: data.expiresAt }));
+    input.value = '';
+    document.getElementById('signin-overlay').classList.remove('open');
+    const resolve = signInResolve;
+    signInPromise = null;
+    signInResolve = null;
+    resolve();
+  } catch (err) {
+    errorEl.textContent = err.message;
+    input.select();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function signOut() {
+  clearSession();
+  location.reload(); // also clears candidate data held in the page
+}
+
+// ============================================================
+//  API CALLS
+// ============================================================
+// Sends a request to a BridgeBuilder function. Asks the user to sign in when
+// there is no session or it has expired. Retries only failures that are worth
+// retrying (rate limits, timeouts, the AI service being briefly down) and
+// otherwise shows the server's own error message.
+const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+
+async function callApi(url, payload) {
+  const maxAttempts = 3;
+  let signedInAgain = false;
+  for (let attempt = 1; ; attempt++) {
+    if (!getSessionToken()) await requireSignIn();
+
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getSessionToken()}` },
+        body: JSON.stringify(payload),
+      });
+    } catch (networkErr) {
+      if (attempt < maxAttempts) { await new Promise(r => setTimeout(r, attempt * 2000)); continue; }
+      throw new Error('Could not reach the BridgeBuilder server. Check your connection and try again.');
+    }
+
+    if (response.ok) return await response.json();
+
+    let message = '';
+    try { message = (await response.json()).error || ''; } catch { /* non-JSON body */ }
+
+    // Session expired or the passcode changed: sign in again, then retry once.
+    if (response.status === 401 && !signedInAgain) {
+      signedInAgain = true;
+      clearSession();
+      await requireSignIn(message);
+      attempt--;
+      continue;
+    }
+
+    if (RETRYABLE_STATUS.has(response.status) && attempt < maxAttempts) {
+      await new Promise(r => setTimeout(r, attempt * (response.status === 429 ? 4000 : 2000)));
+      continue;
+    }
+
+    throw new Error(message || `Server error ${response.status}. Please try again.`);
+  }
+}
+
+
+// ============================================================
+// Saved jobs and history live in Azure Table Storage, reached through the
+// /api/storage function so storage credentials never reach the browser.
+const AzureTable = {
   async insert(table, entity) {
-    const res = await fetch(this.url(table), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json;odata=nometadata',
-      },
-      body: JSON.stringify(entity),
-    });
-    if (!res.ok) throw new Error(`Storage insert failed: ${res.status}`);
-    return res.json();
+    await callApi(config.storageUrl, { action: 'insert', table, entity });
   },
 
-  async query(table, filter = '') {
-    let url = this.url(table);
-    if (filter) url += `&$filter=${encodeURIComponent(filter)}`;
-    const res = await fetch(url, {
-      headers: { 'Accept': 'application/json;odata=nometadata' },
-    });
-    if (!res.ok) throw new Error(`Storage query failed: ${res.status}`);
-    const data = await res.json();
-    return (data.value || []).reverse(); // newest first
+  async query(table, { partitionKey, rowKey } = {}) {
+    const { entities } = await callApi(config.storageUrl, { action: 'query', table, partitionKey, rowKey });
+    return (entities || []).reverse(); // newest first
   },
 
   async remove(table, partitionKey, rowKey) {
-    const suffix = `(PartitionKey='${encodeURIComponent(partitionKey)}',RowKey='${encodeURIComponent(rowKey)}')`;
-    const res = await fetch(`${STORAGE.base()}/${table}${suffix}?${STORAGE.sas}`, {
-      method: 'DELETE',
-      headers: { 'If-Match': '*' },
-    });
-    if (!res.ok && res.status !== 404) throw new Error(`Storage delete failed: ${res.status}`);
+    await callApi(config.storageUrl, { action: 'delete', table, partitionKey, rowKey });
   },
 };
 
-async function initStorage() {
-  await Promise.all([
-    AzureTable.createTable('SavedJobs'),
-    AzureTable.createTable('Results'),
-    AzureTable.createTable('EnhanceHistory'),
-    AzureTable.createTable('GenerateHistory'),
-    AzureTable.createTable('InterviewHistory'),
-  ]);
+function initStorage() {
   loadSavedJobs();
   loadSavedJobsEnhance();
   loadSavedJobsGenerate();
@@ -1908,7 +2034,7 @@ async function saveJobDescription() {
 
 async function loadSavedJobs() {
   try {
-    const rows = await AzureTable.query('SavedJobs', "PartitionKey eq 'jobs'");
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs' });
     const selectors = ['jd-saved-select', 'enh-jd-saved-select', 'gen-jd-saved-select'];
     selectors.forEach(id => {
       const sel = document.getElementById(id);
@@ -1924,8 +2050,7 @@ async function loadSavedJob() {
   const rowKey = sel.value;
   if (!rowKey) return;
   try {
-    const rows = await AzureTable.query('SavedJobs',
-      `PartitionKey eq 'jobs' and RowKey eq '${rowKey}'`);
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs', rowKey });
     if (!rows.length) return;
     const r = rows[0];
     document.getElementById('job-desc').value = r.Description || '';
@@ -2086,12 +2211,13 @@ let activeFilter = 'all';
 // ============================================================
 //  INIT
 // ============================================================
-window.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('DOMContentLoaded', async () => {
   setupDragDrop('single-drop', handleDropSingle);
   setupDragDrop('batch-drop', handleDropBatch);
   setupDragDrop('enhance-drop', handleDropEnhance);
   setupDragDrop('interview-drop', handleDropInterview);
   addWorkEntry(); // start with one blank work entry
+  if (!getSessionToken()) await requireSignIn();
   initStorage();
 });
 
@@ -2271,39 +2397,7 @@ async function runAnalysis() {
 }
 
 async function callProxy(jobDescription, positionNotes, resumeText, candidateName) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const response = await fetch(config.url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-functions-key': config.key,
-      },
-      body: JSON.stringify({ jobDescription, positionNotes, resumeText, candidateName }),
-    });
-
-    if (response.status === 429) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 3000));
-        continue;
-      }
-      throw new Error('Rate limit exceeded — too many requests. Please wait a moment and retry.');
-    }
-
-    if (response.status >= 500) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 2000));
-        continue;
-      }
-      throw new Error('The server encountered an error — please try again.');
-    }
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw new Error(`Server error ${response.status}: ${errBody}`);
-    }
-
-    return await response.json();
-  }
+  return callApi(config.url, { jobDescription, positionNotes, resumeText, candidateName });
 }
 
 // ============================================================
@@ -2544,7 +2638,7 @@ let enhancementResult = null;
 
 async function loadSavedJobsEnhance() {
   try {
-    const rows = await AzureTable.query('SavedJobs', "PartitionKey eq 'jobs'");
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs' });
     const sel = document.getElementById('enh-jd-saved-select');
     if (!sel) return;
     sel.innerHTML = '<option value="">Load saved JD…</option>' +
@@ -2557,8 +2651,7 @@ async function loadSavedJobEnhance() {
   const rowKey = sel.value;
   if (!rowKey) return;
   try {
-    const rows = await AzureTable.query('SavedJobs',
-      `PartitionKey eq 'jobs' and RowKey eq '${rowKey}'`);
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs', rowKey });
     if (!rows.length) return;
     const r = rows[0];
     document.getElementById('enh-job-desc').value = r.Description || '';
@@ -2634,39 +2727,7 @@ async function runEnhancement() {
 }
 
 async function callEnhanceProxy(jobDescription, positionNotes, interviewNotes, resumeText, candidateName) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const response = await fetch(config.enhanceUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-functions-key': config.key,
-      },
-      body: JSON.stringify({ jobDescription, positionNotes, interviewNotes, resumeText, candidateName }),
-    });
-
-    if (response.status === 429) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 3000));
-        continue;
-      }
-      throw new Error('Rate limit exceeded — too many requests. Please wait a moment and retry.');
-    }
-
-    if (response.status >= 500) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 2000));
-        continue;
-      }
-      throw new Error('The server encountered an error — please try again.');
-    }
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw new Error(`Server error ${response.status}: ${errBody}`);
-    }
-
-    return await response.json();
-  }
+  return callApi(config.enhanceUrl, { jobDescription, positionNotes, interviewNotes, resumeText, candidateName });
 }
 
 function renderEnhanceResult(result, candidateName) {
@@ -2794,7 +2855,7 @@ function collectWorkHistory() {
 
 async function loadSavedJobsGenerate() {
   try {
-    const rows = await AzureTable.query('SavedJobs', "PartitionKey eq 'jobs'");
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs' });
     const sel = document.getElementById('gen-jd-saved-select');
     if (!sel) return;
     sel.innerHTML = '<option value="">Load saved JD…</option>' +
@@ -2807,8 +2868,7 @@ async function loadSavedJobGenerate() {
   const rowKey = sel.value;
   if (!rowKey) return;
   try {
-    const rows = await AzureTable.query('SavedJobs',
-      `PartitionKey eq 'jobs' and RowKey eq '${rowKey}'`);
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs', rowKey });
     if (!rows.length) return;
     const r = rows[0];
     document.getElementById('gen-job-desc').value = r.Description || '';
@@ -2858,39 +2918,7 @@ async function runGeneration() {
 }
 
 async function callGenerateProxy(payload) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const response = await fetch(config.generateUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-functions-key': config.key,
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (response.status === 429) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 3000));
-        continue;
-      }
-      throw new Error('Rate limit exceeded — too many requests. Please wait a moment and retry.');
-    }
-
-    if (response.status >= 500) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 2000));
-        continue;
-      }
-      throw new Error('The server encountered an error — please try again.');
-    }
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw new Error(`Server error ${response.status}: ${errBody}`);
-    }
-
-    return await response.json();
-  }
+  return callApi(config.generateUrl, payload);
 }
 
 function renderGenerateResult(result) {
@@ -3314,7 +3342,7 @@ function clearInterviewFile() {
 // -- Saved JD dropdown --
 async function loadSavedJobsInterview() {
   try {
-    const rows = await AzureTable.query('SavedJobs', "PartitionKey eq 'jobs'");
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs' });
     const sel = document.getElementById('int-jd-saved-select');
     if (!sel) return;
     sel.innerHTML = '<option value="">Load saved JD…</option>' +
@@ -3327,7 +3355,7 @@ async function loadSavedJobInterview() {
   const rowKey = sel.value;
   if (!rowKey) return;
   try {
-    const rows = await AzureTable.query('SavedJobs', `PartitionKey eq 'jobs' and RowKey eq '${rowKey}'`);
+    const rows = await AzureTable.query('SavedJobs', { partitionKey: 'jobs', rowKey });
     if (!rows.length) return;
     document.getElementById('int-job-desc').value = rows[0].Description || '';
     sel.value = '';
@@ -3603,39 +3631,7 @@ function renderWrapUpSummary(result) {
 
 // -- Proxy call --
 async function callInterviewProxy(payload) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const response = await fetch(config.interviewUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-functions-key': config.key,
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (response.status === 429) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 3000));
-        continue;
-      }
-      throw new Error('Rate limit exceeded — please wait a moment and retry.');
-    }
-
-    if (response.status >= 500) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 2000));
-        continue;
-      }
-      throw new Error('The server encountered an error — please try again.');
-    }
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw new Error(`Server error ${response.status}: ${errBody}`);
-    }
-
-    return await response.json();
-  }
+  return callApi(config.interviewUrl, payload);
 }
 
 // -- Clear form --
@@ -3859,31 +3855,7 @@ function openEmailModal(source, contextOverride) {
 }
 
 async function callEmailProxy(context) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const response = await fetch(config.emailUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-functions-key': config.key,
-      },
-      body: JSON.stringify(context),
-    });
-
-    if (response.status === 429) {
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, attempt * 3000));
-        continue;
-      }
-      throw new Error('Rate limit exceeded — please wait a moment and try again.');
-    }
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw new Error(`Server error ${response.status}: ${errBody}`);
-    }
-
-    return await response.json();
-  }
+  return callApi(config.emailUrl, context);
 }
 
 function closeEmailModal() {

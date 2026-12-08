@@ -1,0 +1,9 @@
+.git*
+.github
+.vscode
+local.settings.json
+test
+scripts
+README.md
+index.html
+*.png

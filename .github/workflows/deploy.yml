@@ -11,12 +11,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies and run tests
+        run: |
+          npm ci
+          npm test
+          npm prune --omit=dev
+
       - name: Deploy to Azure Function App
         uses: Azure/functions-action@v1
         with:
           app-name: resume-review-fn-bydkf6hrgvaadwcj
           package: .
           publish-profile: ${{ secrets.AZURE_FUNCTIONAPP_PUBLISH_PROFILE }}
+          respect-funcignore: true
 
       - name: Login to Azure
         uses: azure/login@v2

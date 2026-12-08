@@ -1,13 +1,17 @@
 {
-  "name": "resume-review-proxy",
-  "version": "1.0.0",
-  "description": "Azure Function proxy for Resume Review Tool",
-  "main": "index.js",
+  "name": "bridgebuilder-api",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Azure Functions backend for BridgeBuilder, powered by Claude (Anthropic API)",
   "scripts": {
-    "start": "func start"
+    "start": "func start",
+    "test": "node --test test/",
+    "smoke": "node scripts/smoke-live.js"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0"
+  },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   }
 }
